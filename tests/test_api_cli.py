@@ -47,6 +47,7 @@ def test_metrics_endpoint(client):
 
 def test_cli_end_to_end(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)  # keep test output out of the CI job summary
     assert main(["generate", "--out", "train.parquet", "--n", "8000", "--months", "8", "--seed", "2"]) == 0
     assert main(["train", "--data", "train.parquet", "--trials", "3", "--no-mlflow"]) == 0
     assert main(["gate", "--candidate", "v0001", "--data", "train.parquet", "--promote"]) == 0
