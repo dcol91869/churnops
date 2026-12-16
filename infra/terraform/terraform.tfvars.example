@@ -1,0 +1,7 @@
+project_id            = "my-gcp-project"
+region                = "australia-southeast1"
+github_repository     = "dcol91869/churnops"
+allow_unauthenticated = false
+min_instances         = 0
+max_instances         = 3
+alert_email           = "you@example.com"

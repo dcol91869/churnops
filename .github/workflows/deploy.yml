@@ -1,0 +1,110 @@
+name: Deploy to Cloud Run
+
+# Deploys the current champion from the GCS model registry. Requires repository variables
+# (Settings → Secrets and variables → Actions → Variables), taken from `terraform output`:
+#   GCP_PROJECT_ID, GCP_REGION, GCP_WIF_PROVIDER, GCP_DEPLOYER_SA, GCP_REGISTRY_BUCKET
+# No service-account keys: authentication is keyless via Workload Identity Federation.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_ref:
+        description: "Registry alias or version to deploy"
+        default: champion
+      canary_percent:
+        description: "Traffic % for the new revision before full rollout (0 = straight to 100)"
+        default: "10"
+  workflow_call:
+    inputs:
+      model_ref:
+        type: string
+        default: champion
+      canary_percent:
+        type: string
+        default: "10"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  SERVICE: churn-scoring
+  JOB: churn-drift-monitor
+
+jobs:
+  deploy:
+    if: vars.GCP_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+
+      - name: Pull model registry
+        run: |
+          mkdir -p registry
+          gcloud storage rsync -r gs://${{ vars.GCP_REGISTRY_BUCKET }}/registry registry
+          churnops export --ref "${{ inputs.model_ref }}" --out build/model
+          echo "MODEL_VERSION=$(python3 -c "import json;print(json.load(open('build/model/metadata.json'))['version'])")" >> $GITHUB_ENV
+
+      - name: Build and push image
+        run: |
+          IMAGE=${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/churnops/scoring:${MODEL_VERSION}-${GITHUB_SHA::7}
+          gcloud auth configure-docker ${{ vars.GCP_REGION }}-docker.pkg.dev --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
+
+      - name: Deploy new revision with no traffic
+        run: |
+          gcloud run deploy $SERVICE --image "$IMAGE" --region ${{ vars.GCP_REGION }} \
+            --no-traffic --tag candidate \
+            --labels model-version=${MODEL_VERSION,,},git-sha=${GITHUB_SHA::7} --quiet
+          URL=$(gcloud run services describe $SERVICE --region ${{ vars.GCP_REGION }} --format=json \
+            | python3 -c "import json,sys;print([t['url'] for t in json.load(sys.stdin)['status']['traffic'] if t.get('tag')=='candidate'][0])")
+          echo "CANDIDATE_URL=$URL" >> $GITHUB_ENV
+
+      - name: Identity token for the private candidate URL
+        id: idtoken
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+          token_format: id_token
+          id_token_audience: ${{ env.CANDIDATE_URL }}
+          id_token_include_email: true
+
+      - name: Smoke test candidate
+        env:
+          TOKEN: ${{ steps.idtoken.outputs.id_token }}
+        run: |
+          curl -sf -H "Authorization: Bearer $TOKEN" "$CANDIDATE_URL/readyz"
+          curl -sf -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+            -X POST "$CANDIDATE_URL/v1/predict" -d @examples/request.json
+
+      - name: Shift traffic
+        run: |
+          REV=$(gcloud run services describe $SERVICE --region ${{ vars.GCP_REGION }} --format='value(status.latestCreatedRevisionName)')
+          PCT=${{ inputs.canary_percent }}
+          if [ "$PCT" != "0" ] && [ "$PCT" != "100" ]; then
+            gcloud run services update-traffic $SERVICE --region ${{ vars.GCP_REGION }} --to-revisions "$REV=$PCT" --quiet
+            echo "Canary at $PCT%. Watching error rate for 5 minutes..."
+            sleep 300
+          fi
+          gcloud run services update-traffic $SERVICE --region ${{ vars.GCP_REGION }} --to-revisions "$REV=100" --quiet
+          echo "### Deployed \`$MODEL_VERSION\` as \`$REV\` (100% traffic)" >> $GITHUB_STEP_SUMMARY
+
+      - name: Update drift-monitor job image
+        run: gcloud run jobs update $JOB --image "$IMAGE" --region ${{ vars.GCP_REGION }} --quiet

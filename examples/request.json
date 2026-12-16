@@ -1,0 +1,37 @@
+{
+  "customer_ids": [
+    "C-1001",
+    "C-1002"
+  ],
+  "instances": [
+    {
+      "tenure_months": 2,
+      "monthly_charges": 34.5,
+      "num_seats": 1,
+      "support_tickets_90d": 4,
+      "avg_session_minutes": 3.1,
+      "logins_30d": 2,
+      "late_payments_12m": 2,
+      "discount_pct": 0,
+      "nps_score": 3,
+      "plan": "basic",
+      "contract": "monthly",
+      "payment_method": "invoice",
+      "region": "WA"
+    },
+    {
+      "tenure_months": 48,
+      "monthly_charges": 1890.0,
+      "num_seats": 60,
+      "support_tickets_90d": 0,
+      "avg_session_minutes": 41.0,
+      "logins_30d": 25,
+      "late_payments_12m": 0,
+      "discount_pct": 15,
+      "plan": "enterprise",
+      "contract": "annual",
+      "payment_method": "direct_debit",
+      "region": "NSW"
+    }
+  ]
+}

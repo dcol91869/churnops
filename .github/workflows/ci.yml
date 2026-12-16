@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  MLFLOW_DISABLE_TELEMETRY: "true"
+  MLFLOW_DISABLE_AGENT_HINT: "1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests scripts
+      - run: ruff format --check src tests scripts
+      - run: pytest -q
+
+  pipeline:
+    name: train → gate → drift (end to end)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[train]"
+      - name: Generate training data
+        run: churnops generate --out data/train.parquet
+      - name: Train (Optuna, MLflow)
+        run: churnops train --data data/train.parquet --trials 15 --output-version version.txt
+      - name: Quality gate
+        run: churnops gate --candidate "$(cat version.txt)" --data data/train.parquet --promote --report gate.json
+      - name: Drift check on stable traffic (must pass)
+        run: |
+          churnops generate --out data/live_ok.parquet --n 3000 --seed 99 --start 2026-01 --months 1
+          churnops monitor --data data/live_ok.parquet
+      - name: Drift check on drifted traffic (must alert)
+        run: |
+          churnops generate --out data/live_drift.parquet --n 3000 --seed 98 --start 2026-01 --months 1 --drift
+          set +e; churnops monitor --data data/live_drift.parquet --report drift.json; code=$?; set -e
+          test "$code" -eq 2 || { echo "expected drift alert (exit 2), got $code"; exit 1; }
+      - run: churnops export --ref champion --out build/model
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-bundle
+          path: build/model
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            gate.json
+            drift.json
+            mlflow.db
+
+  container:
+    name: build + smoke-test image
+    needs: pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: model-bundle
+          path: build/model
+      - run: docker build -t churnops:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name api -p 8080:8080 churnops:ci
+          for i in $(seq 1 30); do curl -sf localhost:8080/readyz && break; sleep 1; done
+          curl -sf localhost:8080/v1/model | python3 -m json.tool | head -20
+          curl -sf -X POST localhost:8080/v1/predict -H 'Content-Type: application/json' \
+            -d @examples/request.json | tee response.json
+          python3 -c "import json;r=json.load(open('response.json'));assert len(r['predictions'])==2;print('OK',r['model_version'])"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/v1/predict -H 'Content-Type: application/json' -d '{"instances":[{"plan":"platinum"}]}')
+          test "$code" = "422"
+          docker logs api | grep -c '"event": "prediction"'
+      - if: always()
+        run: docker rm -f api || true
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate

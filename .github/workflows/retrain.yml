@@ -1,0 +1,85 @@
+name: Retrain
+
+# Weekly retraining, manual runs, or triggered by a drift alert
+# (POST /repos/{owner}/{repo}/dispatches with event_type "drift-alert").
+# The challenger is promoted and deployed only if it passes the champion/challenger gate.
+
+on:
+  schedule:
+    - cron: "17 19 * * 0" # Mondays 06:17 Sydney (AEDT)
+  workflow_dispatch:
+    inputs:
+      trials:
+        default: "40"
+  repository_dispatch:
+    types: [drift-alert]
+
+permissions:
+  contents: read
+  id-token: write
+  actions: write
+
+env:
+  MLFLOW_DISABLE_TELEMETRY: "true"
+
+jobs:
+  retrain:
+    if: vars.GCP_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    outputs:
+      promoted: ${{ steps.gate.outputs.promoted }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[train,gcp]"
+
+      - name: Pull registry
+        run: |
+          mkdir -p registry
+          gcloud storage rsync -r gs://${{ vars.GCP_REGISTRY_BUCKET }}/registry registry || true
+
+      - name: Fetch training data
+        run: |
+          if [ -n "${{ vars.TRAINING_QUERY }}" ]; then
+            python scripts/export_training_data.py --project ${{ vars.GCP_PROJECT_ID }} \
+              --query "${{ vars.TRAINING_QUERY }}" --out data/train.parquet
+          else
+            echo "::warning::TRAINING_QUERY not set: using synthetic data"
+            churnops generate --out data/train.parquet --seed ${{ github.run_number }}
+          fi
+
+      - name: Train
+        run: churnops train --data data/train.parquet --trials ${{ inputs.trials || '40' }} --output-version version.txt
+
+      - name: Gate and promote
+        id: gate
+        run: |
+          set +e
+          churnops gate --candidate "$(cat version.txt)" --data data/train.parquet --promote --report gate.json
+          code=$?; set -e
+          echo "promoted=$([ $code -eq 0 ] && echo true || echo false)" >> $GITHUB_OUTPUT
+
+      - name: Push registry (new version is kept even if not promoted, for audit)
+        run: gcloud storage rsync -r registry gs://${{ vars.GCP_REGISTRY_BUCKET }}/registry
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retrain-${{ github.run_number }}
+          path: |
+            gate.json
+            mlflow.db
+
+  deploy:
+    needs: retrain
+    if: needs.retrain.outputs.promoted == 'true'
+    uses: ./.github/workflows/deploy.yml
+    with:
+      model_ref: champion
+      canary_percent: "10"

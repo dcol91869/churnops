@@ -1,0 +1,16 @@
+data/
+registry/
+build/
+mlruns/
+mlflow.db
+.last_version
+drift.json
+gate.json
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.terraform/
+*.tfstate*
+terraform.tfvars
