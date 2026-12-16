@@ -1,5 +1,7 @@
 # churnops
 
+![churnops: production MLOps on Google Cloud](docs/assets/churnops-banner.png)
+
 **A production-style MLOps pipeline on Google Cloud, end to end:** train → tune → track → gate →
 ship → monitor → retrain → roll back.
 
